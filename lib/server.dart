@@ -314,6 +314,29 @@ class KazumiWebServer {
     }
   }
 
+  static String? _extractDirectMediaUrl(Plugin plugin, String fullEpisodeUrl) {
+    bool isDirectMedia(String u) {
+      final lower = u.toLowerCase();
+      final path = Uri.tryParse(lower)?.path ?? lower;
+      return path.endsWith('.m3u8') ||
+          path.endsWith('.mp4') ||
+          path.endsWith('.flv') ||
+          path.endsWith('.webm');
+    }
+
+    if (!plugin.useWebview || isDirectMedia(fullEpisodeUrl)) {
+      return fullEpisodeUrl;
+    }
+    final uri = Uri.tryParse(fullEpisodeUrl);
+    final embedded = uri?.queryParameters['url']?.trim();
+    if (embedded != null &&
+        (embedded.startsWith('http://') || embedded.startsWith('https://')) &&
+        isDirectMedia(embedded)) {
+      return embedded;
+    }
+    return null;
+  }
+
   Future<Response> _handleResolve(Request request) async {
     final pluginName = request.url.queryParameters['plugin']?.trim() ?? '';
     final episodeUrl = request.url.queryParameters['episodeUrl']?.trim() ?? '';
@@ -330,10 +353,22 @@ class KazumiWebServer {
 
     final fullEpisodeUrl = plugin.buildFullUrl(episodeUrl);
     try {
-      final source = await resolver.resolve(
-        plugin: plugin,
-        episodeUrl: fullEpisodeUrl,
-      );
+      final directUrl = _extractDirectMediaUrl(plugin, fullEpisodeUrl);
+      final VideoSource source;
+      if (directUrl != null) {
+        logInfo(
+            'SourceResolver: direct media bypass for ${plugin.name} -> $directUrl');
+        source = VideoSource(
+          url: directUrl,
+          offset: 0,
+          type: VideoSourceType.online,
+        );
+      } else {
+        source = await resolver.resolve(
+          plugin: plugin,
+          episodeUrl: fullEpisodeUrl,
+        );
+      }
       final session = ProxySession(
         originalUrl: source.url,
         referer: plugin.referer,
