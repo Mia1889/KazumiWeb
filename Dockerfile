@@ -41,6 +41,9 @@ FROM ubuntu:24.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       libgtk-3-0t64 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 \
+      glib-networking dbus dbus-x11 \
+      libgl1-mesa-dri libegl-mesa0 libgles2 \
+      gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
       xvfb xauth tini \
       fonts-noto-cjk \
       ca-certificates curl \
@@ -54,7 +57,11 @@ COPY --from=build /src/web/ /app/web/
 # XDG_DATA_HOME 决定 getApplicationSupportDirectory 的落点 → 挂卷持久化
 ENV KAZUMI_WEB_HEADLESS=1 \
     KAZUMI_WEB_PORT=8333 \
-    XDG_DATA_HOME=/data
+    XDG_DATA_HOME=/data \
+    LIBGL_ALWAYS_SOFTWARE=1 \
+    WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 \
+    WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+    WEBKIT_DISABLE_COMPOSITING_MODE=1
 
 VOLUME /data
 EXPOSE 8333
@@ -62,6 +69,5 @@ EXPOSE 8333
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
   CMD curl -fs "http://127.0.0.1:${KAZUMI_WEB_PORT}/api/about" || exit 1
 
-# xvfb-run -a：自动挑选空闲 display，虚拟屏幕供 Flutter/webkitgtk 渲染
-# tini 作 PID 1：xvfb-run 当 PID 1 时收不到 Xvfb 的就绪信号会永久挂起
-ENTRYPOINT ["tini", "--", "xvfb-run", "-a", "-s", "-screen 0 1280x720x24", "/app/kazumi_web"]
+# dbus-run-session + xvfb-run：为容器内 WebKitGTK 提供完整会话总线与虚拟显示
+ENTRYPOINT ["tini", "--", "dbus-run-session", "--", "xvfb-run", "-a", "-s", "-screen 0 1280x720x24", "/app/kazumi_web"]
