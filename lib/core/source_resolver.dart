@@ -20,7 +20,7 @@ class SourceResolver {
   Future<VideoSource> resolve({
     required Plugin plugin,
     required String episodeUrl,
-    Duration timeout = const Duration(seconds: 20),
+    Duration timeout = const Duration(seconds: 60),
   }) {
     return _lock.synchronized(() async {
       _provider ??= WebViewVideoSourceService();
