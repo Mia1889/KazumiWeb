@@ -12,6 +12,7 @@ import 'package:kazumi_web/core/bangumi_account_sync.dart';
 import 'package:kazumi_web/core/captcha_flow.dart';
 import 'package:kazumi_web/core/library_store.dart';
 import 'package:kazumi_web/core/plugin_registry.dart';
+import 'package:kazumi_web/core/release_checker.dart';
 import 'package:kazumi_web/core/source_resolver.dart';
 import 'package:kazumi_web/core/theme_export.dart';
 import 'package:kazumi_web/logger.dart';
@@ -29,6 +30,7 @@ import 'package:kazumi_web/request/apis/danmaku_api.dart';
 import 'package:kazumi_web/services/plugin/rule_engine_models.dart';
 import 'package:kazumi_web/services/storage/storage.dart';
 import 'package:kazumi_web/services/video_source/video_source_service.dart';
+import 'package:kazumi_web/utils/dandan_credentials.dart';
 import 'package:kazumi_web/utils/http_headers.dart';
 
 /// LAN Web 服务（独立版）。
@@ -96,8 +98,9 @@ class KazumiWebServer {
         '/api/about',
         (Request r) => _json({
               'version': appVersion,
-              'repository': 'https://github.com/0Chencc/KazumiWeb',
+              'repository': repositoryUrl,
             }));
+    router.get('/api/update', _handleCheckUpdate);
 
     // ====== 规则能力（本地规则引擎） ======
     router.get('/api/plugins', _handlePlugins);
@@ -109,11 +112,14 @@ class KazumiWebServer {
     router.get('/api/danmaku/episodes', _handleDanmakuEpisodes);
     router.get('/api/danmaku/episode', _handleDanmakuByEpisode);
     router.get('/api/theme', _handleTheme);
+    router.get('/api/theme/colors', _handleThemeColors);
 
     // ====== 规则管理 ======
     router.get('/api/rules/catalog', _handleRulesCatalog);
     router.post('/api/rules/install', _handleRulesInstall);
     router.post('/api/rules/import', _handleRulesImport);
+    router.put('/api/rules/order', _handleRulesReorder);
+    router.get('/api/rules/<name>', _handleRulesExport);
     router.delete('/api/rules/<name>', _handleRulesRemove);
 
     // ====== 设置 ======
@@ -159,6 +165,8 @@ class KazumiWebServer {
         (Request r, String id) => _bangumiCall(() => bangumi.relations(int.parse(id))));
     router.get('/api/bangumi/character/<id|[0-9]+>',
         (Request r, String id) => _bangumiCall(() => bangumi.character(int.parse(id))));
+    router.get('/api/bangumi/character/<id|[0-9]+>/comments',
+        (Request r, String id) => _bangumiCall(() => bangumi.characterComments(int.parse(id))));
     router.get('/api/bangumi/<id|[0-9]+>/episodes',
         (Request r, String id) => _bangumiCall(() => bangumi.episodes(int.parse(id))));
     router.get(
@@ -195,9 +203,16 @@ class KazumiWebServer {
               'name': p.name,
               'version': p.version,
               'baseUrl': p.baseUrl,
-              'useNativePlayer': p.useNativePlayer,
+              'searchUrl': p.usesApiSearch ? p.baseUrl : p.searchURL,
               'useLegacyParser': p.useLegacyParser,
-              'muliSources': p.muliSources,
+              'searchMode': p.searchMode,
+              'chapterMode': p.chapterMode,
+              'adBlocker': p.adBlocker,
+              'captchaType': p.antiCrawlerConfig.enabled
+                  ? p.antiCrawlerConfig.captchaType
+                  : 0,
+              'userAgent': p.userAgent,
+              'referer': p.referer,
             })
         .toList();
     return _json(list);
@@ -426,8 +441,24 @@ class KazumiWebServer {
       });
     } catch (e, st) {
       logError('danmaku fetch failed', e, st);
-      return _jsonError(502, 'danmaku_failed', e.toString());
+      return _danmakuError(e, '弹幕加载失败，请稍后重试');
     }
+  }
+
+  /// 403 是弹弹play 不接受服务端的凭证，重试没有意义，直接说明原因。
+  Response _danmakuError(Object error, String message) {
+    if (error is! NetworkException || error.statusCode != 403) {
+      return _jsonError(502, 'danmaku_failed', message);
+    }
+    final configured = dandanCredentials.values.every((v) => v.isNotEmpty);
+    final response = (error.rawError as DioException).response;
+    final reason = response?.headers.value('x-error-message') ?? '403';
+    return _jsonError(
+        403,
+        'danmaku_unauthorized',
+        configured
+            ? '弹弹play 拒绝了请求（$reason），请检查服务端的凭证与系统时间'
+            : '服务端没有配置弹弹play 凭证，弹幕暂不可用');
   }
 
   // ====== 弹幕源切换（对齐上游 danmaku_source_sheet：搜索番剧 → 选分集） ======
@@ -450,7 +481,7 @@ class KazumiWebServer {
       });
     } catch (e, st) {
       logError('danmaku search failed', e, st);
-      return _jsonError(502, 'danmaku_failed', '弹幕源检索失败，请稍后重试');
+      return _danmakuError(e, '弹幕源检索失败，请稍后重试');
     }
   }
 
@@ -469,7 +500,7 @@ class KazumiWebServer {
       });
     } catch (e, st) {
       logError('danmaku episodes failed', e, st);
-      return _jsonError(502, 'danmaku_failed', '获取分集失败，请稍后重试');
+      return _danmakuError(e, '获取分集失败，请稍后重试');
     }
   }
 
@@ -487,34 +518,56 @@ class KazumiWebServer {
       });
     } catch (e, st) {
       logError('danmaku by episode failed', e, st);
-      return _jsonError(502, 'danmaku_failed', '弹幕加载失败，请稍后重试');
+      return _danmakuError(e, '弹幕加载失败，请稍后重试');
     }
   }
 
+  /// GET /api/theme?color=green&oled=1，color 取 [themeSeeds] 的键。
   Response _handleTheme(Request request) {
-    const seed = Colors.green;
-    final light = buildScheme(
-      seed: seed,
-      brightness: Brightness.light,
-      oledEnhance: false,
-    );
-    final dark = buildScheme(
-      seed: seed,
-      brightness: Brightness.dark,
-      oledEnhance: false,
-    );
+    final query = request.url.queryParameters;
+    final seed = themeSeeds[query['color']] ?? themeSeeds.values.first;
+    final oled = query['oled'] == '1';
     return _json({
-      'version': 2,
-      'themeMode': 'system',
-      'primaryColor': '#4CAF50',
-      'useDynamicColor': false,
-      'oledEnhance': false,
       'schemes': {
-        'light': exportColorTokens(light),
-        'dark': exportColorTokens(dark),
+        for (final brightness in Brightness.values)
+          brightness.name: exportColorTokens(buildScheme(
+              seed: seed.color, brightness: brightness, oledEnhance: oled)),
       },
       'typography': exportTypographyTokens(),
     });
+  }
+
+  /// 配色方案页的候选色：名称 + 明暗两套预览色。
+  Response _handleThemeColors(Request request) {
+    return _json({
+      'items': [
+        for (final MapEntry(:key, :value) in themeSeeds.entries)
+          {
+            'key': key,
+            'label': value.label,
+            for (final brightness in Brightness.values)
+              brightness.name: exportColorTokens(buildScheme(
+                  seed: value.color,
+                  brightness: brightness,
+                  oledEnhance: false)),
+          },
+      ],
+    });
+  }
+
+  Future<Response> _handleCheckUpdate(Request request) async {
+    try {
+      final latest = await fetchLatestRelease();
+      return _json({
+        'current': appVersion,
+        'latest': latest?.version,
+        'url': latest?.url,
+        'hasUpdate': latest != null && latest.isNewerThan(appVersion),
+      });
+    } catch (e) {
+      logWarn('update check failed', e);
+      return _jsonError(502, 'update_failed', '检查更新失败，请稍后重试');
+    }
   }
 
   // ====== 规则管理 ======
@@ -584,6 +637,28 @@ class KazumiWebServer {
       logWarn('rule import failed', e);
       return _jsonError(502, 'import_failed', '规则导入失败：$e');
     }
+  }
+
+  /// 导出规则原始 JSON，供 web 端生成 kazumi:// 分享链接。
+  Response _handleRulesExport(Request request, String name) {
+    final plugin = registry.find(Uri.decodeComponent(name));
+    if (plugin == null) {
+      return _jsonError(404, 'rule_not_found', 'rule not found');
+    }
+    return _json(plugin.toJson());
+  }
+
+  /// 调整展示顺序：body 为 {names: [规则名...]}。
+  Future<Response> _handleRulesReorder(Request request) async {
+    final List<String> names;
+    try {
+      final json = jsonDecode(await request.readAsString()) as Map;
+      names = (json['names'] as List).cast<String>();
+    } catch (_) {
+      return _jsonError(400, 'invalid_params', 'names is required');
+    }
+    await registry.reorder(names);
+    return _json({'ok': true});
   }
 
   Future<Response> _handleRulesRemove(Request request, String name) async {
@@ -984,6 +1059,7 @@ class KazumiWebServer {
     '.css': 'text/css; charset=utf-8',
     '.ttf': 'font/ttf',
     '.png': 'image/png',
+    '.jpeg': 'image/jpeg',
     '.svg': 'image/svg+xml',
     '.json': 'application/manifest+json',
   };
@@ -993,8 +1069,14 @@ class KazumiWebServer {
   /// 拿不到新的 JS/CSS。第三方库与字体几乎不变，保留长缓存。
   static const Set<String> _ownAssets = {
     'index.html',
+    'icons.js',
+    'ui.js',
     'app.js',
+    'detail.js',
+    'settings.js',
+    'danmaku.js',
     'player.js',
+    'shapes.css',
     'styles.css',
     'manifest.json',
   };
